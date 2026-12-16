@@ -25,6 +25,8 @@ Windows and macOS support is included via helper scripts but less extensively te
 ## Tools
 
 Day-to-day binaries: **`dump_tool`** (firmware), **`img_tool`** (Allwinner `IMAGEWTY` `.img` firmware update images), **`data_renderer`** (`.data` UI), and **`compile_fex`** (recompile an edited `sys_config.fex`).
+To get a dump in the first place there is `xfel_spi_nor` (over USB in FEL mode) and the [SD card NOR dumper](#sd-card-nor-dumper-nor_dumper), bootable SD card images that dump the NOR onto the same card - no FEL mode, PC connection.
+
 `melis-boot`, `minfs`, `gpt`, `udisk`, `image`, `dump`, and `melis-data` are internal libraries — not standalone tools themselves, though `melis-boot` is where `compile_fex` lives as a binary target, and `image` is what `img_tool` is built on.
 
 You can use the compiled executables directly...
@@ -110,6 +112,43 @@ Sub-crate roles:
 | `minfs`      | ROOTFS pack/unpack                                  |
 | `udisk`      | UDISK FAT16 pack/unpack                             |
 | `image`      | Allwinner `IMAGEWTY` `.img` pack/unpack — backs the `img_tool` binary |
+
+## SD Card NOR Dumper (`nor_dumper`)
+
+Bootable SD card images that back up the 16 MiB SPI NOR (stock firmware) without FEL, a PC connection or Linux.
+Boot0 and OpenSBI start U-Boot, which runs the script `nordump.scr` from the card's FAT partition, reads the whole flash and saves it on the same card.
+Nothing is ever written to the flash.
+
+| Image | Use |
+|---|---|
+| [`nor_dumper_backlight.img.xz`](nor_dumper/nor_dumper_backlight.img.xz) | HZ-B500: the backlight (PG15, PD22) turns on at the start and off when finished (success or failure) |
+| [`nor_dumper.img.xz`](nor_dumper/nor_dumper.img.xz) | Other F133/D1s boards with unknown wiring: touches no GPIO and shows no progress; wait about a minute or two|
+
+1. Write the image to an SD card (whole device, erases the card).
+   The card gets a 40 MiB FAT16 partition labelled `NORDUMP`.
+
+   ```bash
+   xz -dc nor_dumper/nor_dumper_backlight.img.xz | sudo dd of=/dev/sdX bs=1M conv=fsync
+   ```
+
+   balenaEtcher should take the `.img.xz` directly.
+2. Insert the card into the device and power it on.
+   The SD card has priority over the NOR, so nothing else needs to be done.
+3. When the backlight goes off, disconnect the power.
+4. On a PC, copy `nordump.bin` (the flash) and `nordump.log` from the `NORDUMP` partition.
+   `dump_tool` and `img_tool` read the dump.
+
+`nordump.log` contains `result=ok` with `size` and `sha256` of the dump, or `result=failed` with an `error` (no or unknown flash, read error, partition full).
+Progress and errors also go to UART0 (PE2 TX / PE3 RX, 115200 8N1).
+
+Limits: flash up to 32 MiB, and the flash chip must be known to U-Boot (an unknown chip shows its JEDEC ID on UART0).
+Boot0 carries the HZ-B500 DRAM settings and U-Boot its device tree (SD card on SDC0, flash on SPI0: PC2 clk, PC3 cs, PC4 mosi, PC5 miso); a board that differs stops early or reports no flash.
+
+The images contain Boot0 (GPL-2.0+), OpenSBI (BSD-2-Clause) and U-Boot (GPL-2.0+, mainline with an F133/D1s target added) and are built from [hz-b500-buildroot](https://github.com/Gamadril/hz-b500-buildroot) (see its "Dumping the SPI NOR" section):
+
+```bash
+make BR2_EXTERNAL=../hz-b500-buildroot O=output-nordumper hz_b500_nordumper_defconfig && make O=output-nordumper
+```
 
 ## Release Bundle
 
