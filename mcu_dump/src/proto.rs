@@ -367,9 +367,7 @@ mod tests {
         frame.extend_from_slice(&data_payload(&get_info));
         assert_eq!(
             frame,
-            [
-                0x4b, 0x01, 0x08, 0x00, 0x5a, 0x52, 0x59, 0x41, 0x4e, 0x00, 0x67, 0xca, 0x60, 0x44
-            ]
+            [0x4b, 0x01, 0x08, 0x00, 0x5a, 0x52, 0x59, 0x41, 0x4e, 0x00, 0x67, 0xca, 0x60, 0x44]
         );
 
         let auth = command_block(AUTHORIZE, calckey(0x1b08_82c7), 0, 0);
@@ -378,9 +376,7 @@ mod tests {
         frame.extend_from_slice(&data_payload(&auth));
         assert_eq!(
             frame,
-            [
-                0x4b, 0x01, 0x08, 0x00, 0x55, 0x1a, 0x1a, 0x83, 0xd5, 0x00, 0x00, 0x00, 0x13, 0x32
-            ]
+            [0x4b, 0x01, 0x08, 0x00, 0x55, 0x1a, 0x1a, 0x83, 0xd5, 0x00, 0x00, 0x00, 0x13, 0x32]
         );
     }
 
@@ -487,7 +483,12 @@ mod tests {
         assert_eq!(link.counter, 0, "sync resets the packet counter");
 
         let got = link
-            .exec(command_block(GET_INFO, 0x5259_414e, 0, 0x67ca), None, 24, None)
+            .exec(
+                command_block(GET_INFO, 0x5259_414e, 0, 0x67ca),
+                None,
+                24,
+                None,
+            )
             .unwrap();
         assert_eq!(got, expected_info);
 

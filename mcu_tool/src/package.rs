@@ -524,7 +524,13 @@ pub(super) fn decode_flash(
         "PASS flash directory bounds, bank lengths and non-overlap with bootstrap/header/CRC"
             .into(),
     );
-    result.add("flash-directory.bin", &directory, source.encoded, 0x40, None);
+    result.add(
+        "flash-directory.bin",
+        &directory,
+        source.encoded,
+        0x40,
+        None,
+    );
     result.add(
         "raw/flash-tail.bin",
         &flash[last_bank_end..],
@@ -567,14 +573,17 @@ mod tests {
     fn candidate_selection_requires_every_page_to_pass() {
         let mut flash = fixture(Some(0x1665b6e5));
         let bank = bank(&flash).unwrap();
-        let (key, base, bytes) = decode_code(&bank, &flash, DEFAULT_FINGERPRINT, 0xf3a4, None).unwrap();
+        let (key, base, bytes) =
+            decode_code(&bank, &flash, DEFAULT_FINGERPRINT, 0xf3a4, None).unwrap();
         assert_eq!((key, base), (0xb5910419, 0x1665b6e5));
         assert_eq!(bytes[..PAGE], [0x31; PAGE]);
         assert_eq!(bytes[PAGE..], [0x32; PAGE]);
         flash[2 * PAGE] ^= 1;
-        assert!(decode_code(&bank, &flash, DEFAULT_FINGERPRINT, 0xf3a4, None)
-            .unwrap_err()
-            .contains("no target-key candidate"));
+        assert!(
+            decode_code(&bank, &flash, DEFAULT_FINGERPRINT, 0xf3a4, None)
+                .unwrap_err()
+                .contains("no target-key candidate")
+        );
     }
 
     #[test]

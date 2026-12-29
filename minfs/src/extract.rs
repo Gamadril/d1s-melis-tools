@@ -25,9 +25,8 @@ pub(crate) fn extract_fs(
 
     let minfs_header =
         MinfsHeader::read(&mut reader).map_err(|e| format!("Error reading input file: {}", e))?;
-    let magic = String::from_utf8(minfs_header.magic).unwrap();
-    if magic != MINFS_MAGIC {
-        return Err(format!("Input file is not a MINFS image"));
+    if minfs_header.magic != MINFS_MAGIC.as_bytes() {
+        return Err("Input file is not a MINFS image".to_string());
     }
 
     if in_file_size < minfs_header.size.into() {
@@ -376,4 +375,18 @@ fn extract_dir(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn garbage_image_is_an_error() {
+        let dir = std::env::temp_dir();
+        let image = dir.join(format!("minfs_garbage_{}.bin", std::process::id()));
+        // 0xe0 0xa0 0xdd is not valid UTF-8
+        std::fs::write(&image, [0xe0, 0xa0, 0xdd, 0x08].repeat(256)).unwrap();
+        let res = super::extract_fs(&image, dir.join("minfs_garbage_out"));
+        std::fs::remove_file(&image).unwrap();
+        assert_eq!(res.unwrap_err(), "Input file is not a MINFS image");
+    }
 }

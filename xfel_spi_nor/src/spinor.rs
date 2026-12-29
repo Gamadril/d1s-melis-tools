@@ -92,7 +92,7 @@ impl SpinorFlash {
         let mut rem = total;
         while rem > 0 {
             let n = rem.min(65536) as usize;
-            helper_read(&mut self.fel, &p, a as u32, &mut buf[off..off + n]);
+            helper_read(&mut self.fel, &p, a as u32, &mut buf[off..off + n])?;
             a += n as u64;
             off += n;
             rem -= n as u64;
@@ -116,7 +116,7 @@ impl SpinorFlash {
         let mut prog = Progress::start(cnt);
         while cnt > 0 {
             let n = cnt.min(262144);
-            helper_erase(&mut self.fel, &p, base, n);
+            helper_erase(&mut self.fel, &p, base, n)?;
             base += n;
             cnt -= n;
             if let Some(p) = prog.as_mut() {
@@ -132,7 +132,7 @@ impl SpinorFlash {
         let mut rem = data.len() as u64;
         while rem > 0 {
             let n = rem.min(65536) as usize;
-            helper_write(&mut self.fel, &p, a as u32, &data[off..off + n]);
+            helper_write(&mut self.fel, &p, a as u32, &data[off..off + n])?;
             a += n as u64;
             off += n;
             rem -= n as u64;
@@ -156,7 +156,7 @@ impl SpinorFlash {
         let mut prog = Progress::start(cnt);
         while cnt > 0 {
             let n = cnt.min(262144);
-            helper_erase(&mut self.fel, &p, base, n);
+            helper_erase(&mut self.fel, &p, base, n)?;
             base += n;
             cnt -= n;
             if let Some(p) = prog.as_mut() {
@@ -217,10 +217,9 @@ fn spi_xfer(
     fel: &mut Fel,
     swapbuf: u32,
     swaplen: u32,
-    cmdlen: u32,
     tx: Option<&[u8]>,
     rx: Option<&mut [u8]>,
-) -> bool {
+) -> Result<()> {
     let txlen = tx.map(|t| t.len()).unwrap_or(0);
     let rxlen = rx.as_ref().map(|r| r.len()).unwrap_or(0);
     if txlen <= swaplen as usize && rxlen <= swaplen as usize {
@@ -235,20 +234,16 @@ fn spi_xfer(
         cbuf.push(SpiCmd::Deselect as u8);
         cbuf.push(SpiCmd::End as u8);
         if let Some(t) = tx {
-            let _ = fel.write(swapbuf, t);
+            fel.write(swapbuf, t)?;
         }
-        if cbuf.len() as u32 > cmdlen || d1::spi_run(fel, &cbuf).is_err() {
-            return false;
-        }
+        d1::spi_run(fel, &cbuf)?;
         if let Some(r) = rx {
-            let _ = fel.read(swapbuf, r);
+            fel.read(swapbuf, r)?;
         }
-        true
+        Ok(())
     } else {
         let cbuf = [SpiCmd::Select as u8, SpiCmd::End as u8];
-        if d1::spi_run(fel, &cbuf).is_err() {
-            return false;
-        }
+        d1::spi_run(fel, &cbuf)?;
         let mut tx_off = 0usize;
         let tx = tx.unwrap_or(&[]);
         while tx_off < tx.len() {
@@ -256,10 +251,8 @@ fn spi_xfer(
             let mut c = Vec::new();
             push_u32_le(&mut c, SpiCmd::TxBuf as u8, swapbuf, n as u32);
             c.push(SpiCmd::End as u8);
-            let _ = fel.write(swapbuf, &tx[tx_off..tx_off + n]);
-            if d1::spi_run(fel, &c).is_err() {
-                return false;
-            }
+            fel.write(swapbuf, &tx[tx_off..tx_off + n])?;
+            d1::spi_run(fel, &c)?;
             tx_off += n;
         }
         if let Some(r) = rx {
@@ -269,14 +262,12 @@ fn spi_xfer(
                 let mut c = Vec::new();
                 push_u32_le(&mut c, SpiCmd::RxBuf as u8, swapbuf, n as u32);
                 c.push(SpiCmd::End as u8);
-                if d1::spi_run(fel, &c).is_err() {
-                    return false;
-                }
-                let _ = fel.read(swapbuf, &mut r[rx_off..rx_off + n]);
+                d1::spi_run(fel, &c)?;
+                fel.read(swapbuf, &mut r[rx_off..rx_off + n])?;
                 rx_off += n;
             }
         }
-        true
+        Ok(())
     }
 }
 
@@ -288,7 +279,7 @@ fn push_u32_le(cbuf: &mut Vec<u8>, cmd: u8, addr: u32, len: u32) {
 
 fn helper_init(fel: &mut Fel) -> Result<Pdata> {
     let mut p = spi_init(fel)?;
-    if !spinor_info(fel, &mut p) {
+    if !spinor_info(fel, &mut p)? {
         return Err(Error::NoSpinor);
     }
     run_init_sequence(fel, &p)?;
@@ -348,138 +339,99 @@ fn run_init_sequence(fel: &mut Fel, p: &Pdata) -> Result<()> {
     }
 }
 
-fn spinor_info(fel: &mut Fel, p: &mut Pdata) -> bool {
-    if spinor_read_sfdp(fel, p) {
-        return true;
+fn spinor_info(fel: &mut Fel, p: &mut Pdata) -> Result<bool> {
+    if spinor_read_sfdp(fel, p)? {
+        return Ok(true);
     }
-    let mut id = 0u32;
-    if spinor_read_id(fel, p, &mut id) && id != 0xffffff && id != 0 {
+    let id = spinor_read_id(fel, p)?;
+    if id != 0xffffff && id != 0 {
         for t in KNOWN_PARTS {
             if id == t.id {
                 p.info = t.to_info();
-                return true;
+                return Ok(true);
             }
         }
         eprintln!("spi nor id 0x{id:06x} not in built-in table (SFDP failed)");
     }
-    false
+    Ok(false)
 }
 
-fn spinor_read_id(fel: &mut Fel, p: &Pdata, id: &mut u32) -> bool {
-    let tx = [OPCODE_RDID];
+fn spinor_read_id(fel: &mut Fel, p: &Pdata) -> Result<u32> {
     let mut rx = [0u8; 3];
-    if !spi_xfer(
+    spi_xfer(
         fel,
         p.swapbuf,
         p.swaplen,
-        p.cmdlen,
-        Some(&tx),
+        Some(&[OPCODE_RDID]),
         Some(&mut rx),
-    ) {
-        return false;
-    }
-    *id = ((rx[0] as u32) << 16) | ((rx[1] as u32) << 8) | (rx[2] as u32);
-    true
+    )?;
+    Ok(u32::from_be_bytes([0, rx[0], rx[1], rx[2]]))
 }
 
-fn spinor_read_sfdp(fel: &mut Fel, p: &mut Pdata) -> bool {
-    const MAX_NPH: usize = 6;
-    let mut tx = [0u8; 5];
+fn spinor_read_sfdp(fel: &mut Fel, p: &mut Pdata) -> Result<bool> {
+    let (swapbuf, swaplen) = (p.swapbuf, p.swaplen);
+    let found = parse_sfdp(&p.info, |addr, buf| {
+        let [_, a2, a1, a0] = addr.to_be_bytes();
+        let tx = [OPCODE_SFDP, a2, a1, a0, 0];
+        spi_xfer(fel, swapbuf, swaplen, Some(&tx), Some(buf))
+    })?;
+    match found {
+        Some(info) => {
+            p.info = info;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Find the basic flash parameter table; `read` fetches bytes from the SFDP address space.
+fn parse_sfdp(
+    base: &SpinorInfo,
+    mut read: impl FnMut(u32, &mut [u8]) -> Result<()>,
+) -> Result<Option<SpinorInfo>> {
+    const MAX_NPH: u32 = 6;
     let mut hdr = [0u8; 8];
-    tx[0] = OPCODE_SFDP;
-    if !spi_xfer(
-        fel,
-        p.swapbuf,
-        p.swaplen,
-        p.cmdlen,
-        Some(&tx),
-        Some(&mut hdr),
-    ) {
-        return false;
-    }
+    read(0, &mut hdr)?;
     if &hdr[0..4] != b"SFDP" {
-        return false;
+        return Ok(None);
     }
-    // Match xfel: always probe SFDP_MAX_NPH headers (not just hdr.nph).
-    let nph = if (hdr[7] as usize) > MAX_NPH {
-        hdr[7] as usize + 1
-    } else {
-        MAX_NPH
-    };
-    let mut ph = vec![[0u8; 8]; nph];
+    // Match xfel: probe at least MAX_NPH headers and take the first valid table.
+    // hdr[6] is the zero-based header count; hdr[7] is unused (0xff).
+    let nph = (hdr[6] as u32 + 1).max(MAX_NPH);
     for i in 0..nph {
-        let addr = i * 8 + 8;
-        tx[0] = OPCODE_SFDP;
-        tx[1] = ((addr >> 16) & 0xff) as u8;
-        tx[2] = ((addr >> 8) & 0xff) as u8;
-        tx[3] = (addr & 0xff) as u8;
-        tx[4] = 0;
-        if !spi_xfer(
-            fel,
-            p.swapbuf,
-            p.swaplen,
-            p.cmdlen,
-            Some(&tx),
-            Some(&mut ph[i]),
-        ) {
+        let mut ph = [0u8; 8];
+        read(i * 8 + 8, &mut ph)?;
+        if ph[0] != 0x00 || ph[7] != 0xff {
             continue;
         }
-    }
-    let mut best: Option<SpinorInfo> = None;
-    for i in 0..nph {
-        if ph[i][0] != 0x00 || ph[i][7] != 0xff {
-            continue;
-        }
-        let addr = (ph[i][4] as u32) | ((ph[i][5] as u32) << 8) | ((ph[i][6] as u32) << 16);
-        let len = ph[i][3] as usize * 4;
+        let addr = u32::from_le_bytes([ph[4], ph[5], ph[6], 0]);
+        let len = ph[3] as usize * 4;
         if len < 8 {
             continue;
         }
         let mut table = vec![0u8; len];
-        tx[0] = OPCODE_SFDP;
-        tx[1] = ((addr >> 16) & 0xff) as u8;
-        tx[2] = ((addr >> 8) & 0xff) as u8;
-        tx[3] = (addr & 0xff) as u8;
-        tx[4] = 0;
-        if !spi_xfer(
-            fel,
-            p.swapbuf,
-            p.swaplen,
-            p.cmdlen,
-            Some(&tx),
-            Some(&mut table),
-        ) {
-            continue;
-        }
+        read(addr, &mut table)?;
         // ptp==0 reads the SFDP header, not the basic flash parameter table
-        if table.len() >= 4 && &table[0..4] == b"SFDP" {
+        if &table[0..4] == b"SFDP" {
             continue;
         }
-        let mut info = p.info.clone();
-        apply_sfdp(&mut info, &table, ph[i][2], ph[i][1]);
+        let mut info = base.clone();
+        apply_sfdp(&mut info, &table, ph[2], ph[1]);
         // Ignore bogus header / fragment parses (e.g. 16 bytes from misread dword 2)
-        if info.capacity < 1024 * 1024 {
-            continue;
-        }
-        if best
-            .as_ref()
-            .map(|b| info.capacity > b.capacity)
-            .unwrap_or(true)
-        {
-            best = Some(info);
+        if info.capacity >= 1024 * 1024 {
+            return Ok(Some(info));
         }
     }
-    if let Some(info) = best {
-        p.info = info;
-        return true;
-    }
-    false
+    Ok(None)
 }
 
 /// SFDP basic parameter table dword (1-based), little-endian (JESD216 / xfel `spinor.c`).
+/// Dwords past the end of a short table read as 0, like xfel.
 fn sfdp_dword(table: &[u8], nth: usize) -> u32 {
-    let o = (nth - 1) * 4;
-    u32::from_le_bytes(table[o..o + 4].try_into().expect("sfdp table too short"))
+    table
+        .chunks_exact(4)
+        .nth(nth - 1)
+        .map_or(0, |d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
 }
 
 fn apply_sfdp(info: &mut SpinorInfo, table: &[u8], major: u8, minor: u8) {
@@ -488,12 +440,11 @@ fn apply_sfdp(info: &mut SpinorInfo, table: &[u8], major: u8, minor: u8) {
     // 2nd dword — flash size
     let mut v = sfdp_dword(table, 2);
     info.capacity = if v & (1 << 31) != 0 {
-        let exp = (v & 0x7fff_ffff) as u64;
-        if exp < 3 {
-            0
-        } else {
-            1u64 << (exp - 3)
-        }
+        // out-of-range exponent (blank 0xff table) → 0, rejected by the caller
+        (v & 0x7fff_ffff)
+            .checked_sub(3)
+            .and_then(|exp| 1u64.checked_shl(exp))
+            .unwrap_or(0)
     } else {
         ((v as u64) + 1) >> 3
     };
@@ -621,7 +572,7 @@ const KNOWN_PARTS: &[KnownPart] = &[
     },
 ];
 
-fn helper_read(fel: &mut Fel, p: &Pdata, addr: u32, buf: &mut [u8]) {
+fn helper_read(fel: &mut Fel, p: &Pdata, addr: u32, buf: &mut [u8]) -> Result<()> {
     let gran = if p.info.read_granularity == 1 {
         buf.len() as u32
     } else {
@@ -639,14 +590,13 @@ fn helper_read(fel: &mut Fel, p: &Pdata, addr: u32, buf: &mut [u8]) {
                 tx[1] = (a >> 16) as u8;
                 tx[2] = (a >> 8) as u8;
                 tx[3] = a as u8;
-                let _ = spi_xfer(
+                spi_xfer(
                     fel,
                     p.swapbuf,
                     p.swaplen,
-                    p.cmdlen,
                     Some(&tx[..4]),
                     Some(&mut buf[pos..pos + n]),
-                );
+                )?;
             }
             4 => {
                 tx[0] = p.info.opcode_read;
@@ -654,14 +604,13 @@ fn helper_read(fel: &mut Fel, p: &Pdata, addr: u32, buf: &mut [u8]) {
                 tx[2] = (a >> 16) as u8;
                 tx[3] = (a >> 8) as u8;
                 tx[4] = a as u8;
-                let _ = spi_xfer(
+                spi_xfer(
                     fel,
                     p.swapbuf,
                     p.swaplen,
-                    p.cmdlen,
                     Some(&tx),
                     Some(&mut buf[pos..pos + n]),
-                );
+                )?;
             }
             _ => break,
         }
@@ -669,12 +618,13 @@ fn helper_read(fel: &mut Fel, p: &Pdata, addr: u32, buf: &mut [u8]) {
         pos += n;
         count -= n as u32;
     }
+    Ok(())
 }
 
-fn helper_erase(fel: &mut Fel, p: &Pdata, addr: u64, count: u64) {
+fn helper_erase(fel: &mut Fel, p: &Pdata, addr: u64, count: u64) -> Result<()> {
     let esize = match erase_unit(&p.info) {
         Some(s) => s as u64,
-        None => return,
+        None => return Ok(()),
     };
     let emask = esize - 1;
     let mut base = addr & !emask;
@@ -682,32 +632,33 @@ fn helper_erase(fel: &mut Fel, p: &Pdata, addr: u64, count: u64) {
     cnt = (cnt + if cnt & emask != 0 { esize } else { 0 }) & !emask;
     while cnt > 0 {
         let len = if p.info.opcode_erase_256k != 0 && (base & 0x3_ffff) == 0 && cnt >= 262144 {
-            sector_erase(fel, p, base as u32, 256);
+            sector_erase(fel, p, base as u32, 256)?;
             262144
         } else if p.info.opcode_erase_64k != 0 && (base & 0xffff) == 0 && cnt >= 65536 {
-            sector_erase(fel, p, base as u32, 64);
+            sector_erase(fel, p, base as u32, 64)?;
             65536
         } else if p.info.opcode_erase_32k != 0 && (base & 0x7fff) == 0 && cnt >= 32768 {
-            sector_erase(fel, p, base as u32, 32);
+            sector_erase(fel, p, base as u32, 32)?;
             32768
         } else if p.info.opcode_erase_4k != 0 && (base & 0xfff) == 0 && cnt >= 4096 {
-            sector_erase(fel, p, base as u32, 4);
+            sector_erase(fel, p, base as u32, 4)?;
             4096
         } else {
-            return;
+            return Ok(());
         };
         base += len;
         cnt -= len;
     }
+    Ok(())
 }
 
-fn sector_erase(fel: &mut Fel, p: &Pdata, addr: u32, k: u32) {
+fn sector_erase(fel: &mut Fel, p: &Pdata, addr: u32, k: u32) -> Result<()> {
     let (opc, alen) = match k {
         4 => (p.info.opcode_erase_4k, 4u8),
         32 => (p.info.opcode_erase_32k, 4),
         64 => (p.info.opcode_erase_64k, 4),
         256 => (p.info.opcode_erase_256k, 4),
-        _ => return,
+        _ => return Ok(()),
     };
     let mut c = Vec::new();
     let sel = |c: &mut Vec<u8>| c.push(SpiCmd::Select as u8);
@@ -752,14 +703,12 @@ fn sector_erase(fel: &mut Fel, p: &Pdata, addr: u32, k: u32) {
             des(&mut c);
             c.push(SpiCmd::End as u8);
         }
-        _ => return,
+        _ => return Ok(()),
     }
-    if c.len() as u32 <= p.cmdlen {
-        let _ = d1::spi_run(fel, &c);
-    }
+    d1::spi_run(fel, &c)
 }
 
-fn helper_write(fel: &mut Fel, p: &Pdata, addr: u32, data: &[u8]) {
+fn helper_write(fel: &mut Fel, p: &Pdata, addr: u32, data: &[u8]) -> Result<()> {
     let mut gran = if p.info.write_granularity == 1 {
         data.len() as u32
     } else {
@@ -771,7 +720,7 @@ fn helper_write(fel: &mut Fel, p: &Pdata, addr: u32, data: &[u8]) {
     let hdr = match p.info.address_length {
         3 => 4u32,
         4 => 5,
-        _ => return,
+        _ => return Ok(()),
     };
     gran = gran.min(p.swaplen - hdr);
     let mut pos = 0usize;
@@ -780,7 +729,7 @@ fn helper_write(fel: &mut Fel, p: &Pdata, addr: u32, data: &[u8]) {
     let (cmd_budget, tx_budget) = match p.info.address_length {
         3 => (p.cmdlen as i32 - 19 - 1, p.swaplen as i32 - gran as i32 - 4),
         4 => (p.cmdlen as i32 - 19 - 1, p.swaplen as i32 - gran as i32 - 5),
-        _ => return,
+        _ => return Ok(()),
     };
 
     while count > 0 {
@@ -813,7 +762,7 @@ fn helper_write(fel: &mut Fel, p: &Pdata, addr: u32, data: &[u8]) {
                     txbuf.push((a >> 8) as u8);
                     txbuf.push(a as u8);
                 }
-                _ => return,
+                _ => return Ok(()),
             }
             txbuf.extend_from_slice(&data[pos..pos + n]);
             clen = cbuf.len() as i32;
@@ -823,7 +772,83 @@ fn helper_write(fel: &mut Fel, p: &Pdata, addr: u32, data: &[u8]) {
             count -= n;
         }
         cbuf.push(SpiCmd::End as u8);
-        let _ = fel.write(p.swapbuf, &txbuf);
-        let _ = d1::spi_run(fel, &cbuf);
+        fel.write(p.swapbuf, &txbuf)?;
+        d1::spi_run(fel, &cbuf)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detect(sfdp: &[u8]) -> Option<SpinorInfo> {
+        parse_sfdp(&KNOWN_PARTS[0].to_info(), |addr, buf| {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = *sfdp.get(addr as usize + i).unwrap_or(&0xff);
+            }
+            Ok(())
+        })
+        .expect("read")
+    }
+
+    /// 16 MiB, 3-byte-address chip: one real parameter header, `dwords` long, table at 0x80.
+    fn sfdp_16m(dwords: u8) -> Vec<u8> {
+        let mut s = vec![0xff; 0x100];
+        s[..8].copy_from_slice(b"SFDP\x00\x01\x00\xff");
+        s[8..16].copy_from_slice(&[0x00, 0x00, 0x01, dwords, 0x80, 0, 0, 0xff]);
+        let table = [
+            0xfff1_20e5u32,
+            0x07ff_ffff,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x520f_200c,
+            0x0000_d810,
+        ];
+        for (i, v) in table.iter().take(dwords as usize).enumerate() {
+            s[0x80 + i * 4..0x84 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        s
+    }
+
+    /// Leftover bytes that look like further table headers must not override the real one:
+    /// a bogus size above 16 MiB selects 4-byte addressing and corrupts every read.
+    #[test]
+    fn sfdp_ignores_garbage_headers() {
+        for index in [1, 5, 20] {
+            let mut s = sfdp_16m(9);
+            let at = 8 + index * 8;
+            // points into the erased (0xff) area
+            s[at..at + 8].copy_from_slice(&[0x00, 0x00, 0x01, 9, 0xd0, 0, 0, 0xff]);
+            let info = detect(&s).expect("detected");
+            assert_eq!(info.capacity, 16 * 1024 * 1024, "garbage header {index}");
+            assert_eq!(info.address_length, 3);
+            assert_eq!(info.opcode_erase_4k, 0x20);
+            assert_eq!(info.opcode_erase_64k, 0xd8);
+        }
+    }
+
+    #[test]
+    fn sfdp_accepts_short_table() {
+        let info = detect(&sfdp_16m(4)).expect("detected");
+        assert_eq!((info.capacity, info.address_length), (16 * 1024 * 1024, 3));
+    }
+
+    #[test]
+    fn sfdp_rejects_blank_table() {
+        let mut s = sfdp_16m(9);
+        s[0x80..].fill(0xff);
+        assert!(detect(&s).is_none());
+    }
+
+    #[test]
+    fn sfdp_reports_usb_errors() {
+        let res = parse_sfdp(&KNOWN_PARTS[0].to_info(), |_, _| {
+            Err(Error::Usb(rusb::Error::Timeout))
+        });
+        assert!(matches!(res, Err(Error::Usb(rusb::Error::Timeout))));
     }
 }
