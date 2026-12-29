@@ -100,7 +100,9 @@ fn run() -> Result<(), String> {
     // minus the wrapper, so the input decides which half of the decoder runs.
     let extraction = if is_flash_image(&bytes) {
         if outer_only {
-            return Err("--outer-only applies to update files; a raw flash dump has no wrapper".into());
+            return Err(
+                "--outer-only applies to update files; a raw flash dump has no wrapper".into(),
+            );
         }
         extract_flash(&bytes, code_key)?
     } else {

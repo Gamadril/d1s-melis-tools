@@ -222,8 +222,20 @@ pub fn extract(input: &[u8], options: &Options) -> Result<Extraction> {
         ],
     };
     result.add("original.bin", input, "input", 0, None);
-    result.add("wrapper-header.bin", &input[..header_size], "input", 0, None);
-    result.add("package.bin", &package, "input (outer decoded)", header_size, None);
+    result.add(
+        "wrapper-header.bin",
+        &input[..header_size],
+        "input",
+        0,
+        None,
+    );
+    result.add(
+        "package.bin",
+        &package,
+        "input (outer decoded)",
+        header_size,
+        None,
+    );
     if !options.outer_only {
         package::decode(&package, &mut result)?;
     }
@@ -278,9 +290,15 @@ impl Extraction {
                 );
             }
             let (source, key_field) = if parameters.supplied_key {
-                ("code key supplied by the caller, validated against every XCOD page CRC16", "supplied_key")
+                (
+                    "code key supplied by the caller, validated against every XCOD page CRC16",
+                    "supplied_key",
+                )
             } else {
-                ("automatic derivation from validated bootstrap and image fields", "recovered_key")
+                (
+                    "automatic derivation from validated bootstrap and image fields",
+                    "recovered_key",
+                )
             };
             writeln!(out, "mode = full\nparameter_source = {source}\nheader_seed = {:#010x}\ndirectory_seed = {:#010x}\nboot_seed = {:#010x}\nboot_crc16 = {:#06x}\ntarget_fingerprint = {:#010x}\n{key_field} = {:#010x}\ncode_seed = {:#010x}", parameters.header, parameters.directory, parameters.boot, parameters.boot_crc, parameters.fingerprint, parameters.raw_key, parameters.code).unwrap();
             let resource_transform = if !parameters.resource_present {
