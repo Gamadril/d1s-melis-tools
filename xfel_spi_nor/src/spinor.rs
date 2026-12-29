@@ -383,103 +383,66 @@ fn spinor_read_id(fel: &mut Fel, p: &Pdata, id: &mut u32) -> bool {
 }
 
 fn spinor_read_sfdp(fel: &mut Fel, p: &mut Pdata) -> bool {
-    const MAX_NPH: usize = 6;
-    let mut tx = [0u8; 5];
+    let (swapbuf, swaplen, cmdlen) = (p.swapbuf, p.swaplen, p.cmdlen);
+    let found = parse_sfdp(&p.info, |addr, buf| {
+        let [_, a2, a1, a0] = addr.to_be_bytes();
+        let tx = [OPCODE_SFDP, a2, a1, a0, 0];
+        spi_xfer(fel, swapbuf, swaplen, cmdlen, Some(&tx), Some(buf))
+    });
+    match found {
+        Some(info) => {
+            p.info = info;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Find the basic flash parameter table; `read` fetches bytes from the SFDP address space.
+fn parse_sfdp(
+    base: &SpinorInfo,
+    mut read: impl FnMut(u32, &mut [u8]) -> bool,
+) -> Option<SpinorInfo> {
+    const MAX_NPH: u32 = 6;
     let mut hdr = [0u8; 8];
-    tx[0] = OPCODE_SFDP;
-    if !spi_xfer(
-        fel,
-        p.swapbuf,
-        p.swaplen,
-        p.cmdlen,
-        Some(&tx),
-        Some(&mut hdr),
-    ) {
-        return false;
+    if !read(0, &mut hdr) || &hdr[0..4] != b"SFDP" {
+        return None;
     }
-    if &hdr[0..4] != b"SFDP" {
-        return false;
-    }
-    // Match xfel: always probe SFDP_MAX_NPH headers (not just hdr.nph).
-    let nph = if (hdr[7] as usize) > MAX_NPH {
-        hdr[7] as usize + 1
-    } else {
-        MAX_NPH
-    };
-    let mut ph = vec![[0u8; 8]; nph];
+    // Match xfel: probe at least MAX_NPH headers and take the first valid table.
+    // hdr[6] is the zero-based header count; hdr[7] is unused (0xff).
+    let nph = (hdr[6] as u32 + 1).max(MAX_NPH);
     for i in 0..nph {
-        let addr = i * 8 + 8;
-        tx[0] = OPCODE_SFDP;
-        tx[1] = ((addr >> 16) & 0xff) as u8;
-        tx[2] = ((addr >> 8) & 0xff) as u8;
-        tx[3] = (addr & 0xff) as u8;
-        tx[4] = 0;
-        if !spi_xfer(
-            fel,
-            p.swapbuf,
-            p.swaplen,
-            p.cmdlen,
-            Some(&tx),
-            Some(&mut ph[i]),
-        ) {
+        let mut ph = [0u8; 8];
+        if !read(i * 8 + 8, &mut ph) || ph[0] != 0x00 || ph[7] != 0xff {
             continue;
         }
-    }
-    let mut best: Option<SpinorInfo> = None;
-    for i in 0..nph {
-        if ph[i][0] != 0x00 || ph[i][7] != 0xff {
-            continue;
-        }
-        let addr = (ph[i][4] as u32) | ((ph[i][5] as u32) << 8) | ((ph[i][6] as u32) << 16);
-        let len = ph[i][3] as usize * 4;
+        let addr = u32::from_le_bytes([ph[4], ph[5], ph[6], 0]);
+        let len = ph[3] as usize * 4;
         if len < 8 {
             continue;
         }
         let mut table = vec![0u8; len];
-        tx[0] = OPCODE_SFDP;
-        tx[1] = ((addr >> 16) & 0xff) as u8;
-        tx[2] = ((addr >> 8) & 0xff) as u8;
-        tx[3] = (addr & 0xff) as u8;
-        tx[4] = 0;
-        if !spi_xfer(
-            fel,
-            p.swapbuf,
-            p.swaplen,
-            p.cmdlen,
-            Some(&tx),
-            Some(&mut table),
-        ) {
-            continue;
-        }
         // ptp==0 reads the SFDP header, not the basic flash parameter table
-        if table.len() >= 4 && &table[0..4] == b"SFDP" {
+        if !read(addr, &mut table) || &table[0..4] == b"SFDP" {
             continue;
         }
-        let mut info = p.info.clone();
-        apply_sfdp(&mut info, &table, ph[i][2], ph[i][1]);
+        let mut info = base.clone();
+        apply_sfdp(&mut info, &table, ph[2], ph[1]);
         // Ignore bogus header / fragment parses (e.g. 16 bytes from misread dword 2)
-        if info.capacity < 1024 * 1024 {
-            continue;
-        }
-        if best
-            .as_ref()
-            .map(|b| info.capacity > b.capacity)
-            .unwrap_or(true)
-        {
-            best = Some(info);
+        if info.capacity >= 1024 * 1024 {
+            return Some(info);
         }
     }
-    if let Some(info) = best {
-        p.info = info;
-        return true;
-    }
-    false
+    None
 }
 
 /// SFDP basic parameter table dword (1-based), little-endian (JESD216 / xfel `spinor.c`).
+/// Dwords past the end of a short table read as 0, like xfel.
 fn sfdp_dword(table: &[u8], nth: usize) -> u32 {
-    let o = (nth - 1) * 4;
-    u32::from_le_bytes(table[o..o + 4].try_into().expect("sfdp table too short"))
+    table
+        .chunks_exact(4)
+        .nth(nth - 1)
+        .map_or(0, |d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
 }
 
 fn apply_sfdp(info: &mut SpinorInfo, table: &[u8], major: u8, minor: u8) {
@@ -488,12 +451,11 @@ fn apply_sfdp(info: &mut SpinorInfo, table: &[u8], major: u8, minor: u8) {
     // 2nd dword — flash size
     let mut v = sfdp_dword(table, 2);
     info.capacity = if v & (1 << 31) != 0 {
-        let exp = (v & 0x7fff_ffff) as u64;
-        if exp < 3 {
-            0
-        } else {
-            1u64 << (exp - 3)
-        }
+        // out-of-range exponent (blank 0xff table) → 0, rejected by the caller
+        (v & 0x7fff_ffff)
+            .checked_sub(3)
+            .and_then(|exp| 1u64.checked_shl(exp))
+            .unwrap_or(0)
     } else {
         ((v as u64) + 1) >> 3
     };
@@ -825,5 +787,71 @@ fn helper_write(fel: &mut Fel, p: &Pdata, addr: u32, data: &[u8]) {
         cbuf.push(SpiCmd::End as u8);
         let _ = fel.write(p.swapbuf, &txbuf);
         let _ = d1::spi_run(fel, &cbuf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detect(sfdp: &[u8]) -> Option<SpinorInfo> {
+        parse_sfdp(&KNOWN_PARTS[0].to_info(), |addr, buf| {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = *sfdp.get(addr as usize + i).unwrap_or(&0xff);
+            }
+            true
+        })
+    }
+
+    /// 16 MiB, 3-byte-address chip: one real parameter header, `dwords` long, table at 0x80.
+    fn sfdp_16m(dwords: u8) -> Vec<u8> {
+        let mut s = vec![0xff; 0x100];
+        s[..8].copy_from_slice(b"SFDP\x00\x01\x00\xff");
+        s[8..16].copy_from_slice(&[0x00, 0x00, 0x01, dwords, 0x80, 0, 0, 0xff]);
+        let table = [
+            0xfff1_20e5u32,
+            0x07ff_ffff,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x520f_200c,
+            0x0000_d810,
+        ];
+        for (i, v) in table.iter().take(dwords as usize).enumerate() {
+            s[0x80 + i * 4..0x84 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        s
+    }
+
+    /// Leftover bytes that look like further table headers must not override the real one:
+    /// a bogus size above 16 MiB selects 4-byte addressing and corrupts every read.
+    #[test]
+    fn sfdp_ignores_garbage_headers() {
+        for index in [1, 5, 20] {
+            let mut s = sfdp_16m(9);
+            let at = 8 + index * 8;
+            // points into the erased (0xff) area
+            s[at..at + 8].copy_from_slice(&[0x00, 0x00, 0x01, 9, 0xd0, 0, 0, 0xff]);
+            let info = detect(&s).expect("detected");
+            assert_eq!(info.capacity, 16 * 1024 * 1024, "garbage header {index}");
+            assert_eq!(info.address_length, 3);
+            assert_eq!(info.opcode_erase_4k, 0x20);
+            assert_eq!(info.opcode_erase_64k, 0xd8);
+        }
+    }
+
+    #[test]
+    fn sfdp_accepts_short_table() {
+        let info = detect(&sfdp_16m(4)).expect("detected");
+        assert_eq!((info.capacity, info.address_length), (16 * 1024 * 1024, 3));
+    }
+
+    #[test]
+    fn sfdp_rejects_blank_table() {
+        let mut s = sfdp_16m(9);
+        s[0x80..].fill(0xff);
+        assert!(detect(&s).is_none());
     }
 }
