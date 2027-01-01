@@ -1,14 +1,17 @@
-//! Invert the identified bootstrap's CRC-based target-key fingerprint.
+//! Recover the code key, either by inverting the identified bootstrap's CRC-based
+//! target-key fingerprint or from the encoded code itself.
 //! Build the affine map from the CRC primitive; no customer keys are embedded.
 
-use crate::codec::crc16;
+use std::collections::HashMap;
+
+use crate::codec::{crc16, seed_from_stream};
 use crate::Result;
 
 pub(crate) fn repeat16(value: u16) -> u32 {
     u32::from(value) | (u32::from(value) << 16)
 }
 
-fn fingerprint(key: u32) -> u32 {
+pub(crate) fn fingerprint(key: u32) -> u32 {
     let [b0, b1, b2, b3] = key.to_le_bytes();
     let bytes = [b0, b1, b2, b3, b3, b2, b1, b0];
     (u32::from(crc16(&bytes[..6], 0x5555)) << 16) | u32::from(crc16(&bytes[2..], 0xaaaa))
@@ -62,9 +65,43 @@ pub(crate) fn recover_keys(target: u32) -> Result<[u32; 2]> {
     Ok([first, first ^ null])
 }
 
+/// Find the XOR base of a bank from `(stored CRC, encoded page)` pairs.
+///
+/// Encoded zero words are the bare XOR stream, so each one leads back to the same
+/// base, while other words scatter. The result is only the best guess: the caller
+/// must still check it against the page CRCs.
+pub(crate) fn guess_base<'a>(pages: impl Iterator<Item = (u16, &'a [u8])>) -> Option<u32> {
+    let mut votes = HashMap::<u32, usize>::new();
+    for (crc, page) in pages {
+        for (j, word) in page.as_chunks::<4>().0.iter().enumerate() {
+            let seed = seed_from_stream(*word, 4 * j);
+            *votes.entry(seed ^ u32::from(crc)).or_default() += 1;
+        }
+    }
+    votes
+        .into_iter()
+        .max_by_key(|&(base, count)| (count, base))
+        .map(|(base, _)| base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::xor_stream;
+
+    #[test]
+    fn base_is_guessed_from_zero_words_among_other_data() {
+        let base = 0x7e3fdebf;
+        let pages = [0x1234u16, 0xfedc].map(|crc| {
+            let mut page: Vec<u8> = (0..512u32).map(|i| (i * i * 7 + 1) as u8).collect();
+            page[300..332].fill(0);
+            xor_stream(&mut page, base ^ u32::from(crc));
+            (crc, page)
+        });
+        let pages = pages.iter().map(|(crc, page)| (*crc, page.as_slice()));
+        assert_eq!(guess_base(pages), Some(base));
+        assert_eq!(guess_base(std::iter::empty()), None);
+    }
 
     #[test]
     fn independent_fingerprint_and_inverse_vectors() {

@@ -183,7 +183,7 @@ pub fn is_flash_image(input: &[u8]) -> bool {
 }
 
 /// Decodes a raw flash dump (as produced by `mcu_dump`). `code_key` is the key
-/// the chip reports; without it the stock key is recovered from the bootstrap.
+/// the chip reports; without it the key is recovered from the image.
 pub fn extract_flash(input: &[u8], code_key: Option<u32>) -> Result<Extraction> {
     let mut result = Extraction {
         wrapper: None,
@@ -296,7 +296,7 @@ impl Extraction {
                 )
             } else {
                 (
-                    "automatic derivation from validated bootstrap and image fields",
+                    "automatic derivation from image contents, validated against every XCOD page CRC16",
                     "recovered_key",
                 )
             };
@@ -309,7 +309,11 @@ impl Extraction {
                 "plaintext"
             };
             writeln!(out, "resource_transform = {resource_transform}").unwrap();
-            writeln!(out, "LIMIT: supports the identified AB5301B bootstrap; unknown INFO/directory fields and raw sections are preserved.").unwrap();
+            writeln!(
+                out,
+                "LIMIT: unknown INFO/directory fields and raw sections are preserved."
+            )
+            .unwrap();
             if self.wrapper.is_some() {
                 writeln!(out, "LIMIT: runtime bases describe the reference mapping; updater and RAM share a base in separate execution phases.").unwrap();
             }
