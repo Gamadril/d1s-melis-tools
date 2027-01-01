@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::codec::{crc16, xor_stream};
-use crate::target_key::{recover_keys, repeat16};
+use crate::target_key::{fingerprint, guess_base, recover_keys, repeat16};
 use crate::{
     checked_range, disjoint, sha256, span, u16le, u32le, DecodingParameters, Extraction, Result,
 };
@@ -13,6 +13,7 @@ const CACHE_CONSTANT: u32 = 0x50504158;
 pub(super) const DEFAULT_FINGERPRINT: u32 = 0x09d4c0cc;
 // Identify the bootstrap whose fingerprint/default/flag behavior was traced.
 // This identifies executable semantics, not a complete firmware input/profile.
+// With any other bootstrap the key is recovered from the encoded code itself.
 const BOOTSTRAP_SHA256: &str = "d0ee4bc492fd580fc7a9b3bbfddf2cd1d32b02c1d99a04686ce66e3932495df0";
 
 fn check_crc(name: &str, bytes: &[u8], initial: u16, expected: u16) -> Result<()> {
@@ -132,6 +133,19 @@ fn read_bank(
 }
 
 impl Bank {
+    /// Guess the XOR base from the encoded payload; `decode` has to confirm it.
+    fn guess_base(&self, flash: &[u8]) -> Result<u32> {
+        let crcs = &flash[self.prefix.clone()][self.table_offset..];
+        let crcs = crcs
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b));
+        let pages = flash[self.payload.clone()].as_chunks::<PAGE>().0;
+        guess_base(crcs.zip(pages.iter().map(|page| page.as_slice())))
+            .ok_or_else(|| "no pages to recover a code key from".into())
+    }
+
     fn decode(&self, flash: &[u8], xor_base: Option<u32>, name: &str) -> Result<Vec<u8>> {
         let mut decoded = flash[self.payload.clone()].to_vec();
         for (j, page) in decoded.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
@@ -163,6 +177,8 @@ struct Boot {
     seed: u32,
     crc: u16,
     runtime_base: u32,
+    /// The decoded bytes are the bootstrap whose fingerprint handling is known.
+    identified: bool,
 }
 
 fn decode_boot(flash: &[u8], header: &[u8]) -> Result<Boot> {
@@ -182,10 +198,8 @@ fn decode_boot(flash: &[u8], header: &[u8]) -> Result<Boot> {
         xor_stream(page, seed ^ index);
     }
     check_crc("boot loader", &decoded, 0xffff, crc)?;
-    if sha256(&decoded) != BOOTSTRAP_SHA256 {
-        return Err("unsupported boot-loader variant: fingerprint derivation is not established for these bytes; use --outer-only to preserve the package".into());
-    }
     Ok(Boot {
+        identified: sha256(&decoded) == BOOTSTRAP_SHA256,
         range,
         decoded,
         seed,
@@ -197,19 +211,21 @@ fn decode_boot(flash: &[u8], header: &[u8]) -> Result<Boot> {
 fn decode_code(
     bank: &Bank,
     flash: &[u8],
-    fingerprint: u32,
+    target: Option<u32>,
     boot_crc: u16,
     code_key: Option<u32>,
 ) -> Result<(u32, u32, Vec<u8>)> {
-    // A dump read off the chip comes with its code key; an update file does not,
-    // so there the key is recovered from the target fingerprint.
-    let candidates = match code_key {
-        Some(key) => vec![key],
-        None => recover_keys(fingerprint)?.to_vec(),
+    let mask = repeat16(boot_crc) ^ CACHE_CONSTANT;
+    // A supplied key wins. Otherwise the key comes from the target fingerprint,
+    // or from the encoded code when the bootstrap is not the identified one.
+    let candidates = match (code_key, target) {
+        (Some(key), _) => vec![key],
+        (None, Some(target)) => recover_keys(target)?.to_vec(),
+        (None, None) => vec![bank.guess_base(flash)? ^ mask],
     };
     let mut selected = None;
     for key in candidates {
-        let base = key ^ repeat16(boot_crc) ^ CACHE_CONSTANT;
+        let base = key ^ mask;
         if let Ok(decoded) = bank.decode(flash, Some(base), "xcod") {
             if selected.is_some() {
                 return Err(
@@ -223,7 +239,7 @@ fn decode_code(
         if code_key.is_some() {
             "the given code key did not decode XCOD: check --code-key".into()
         } else {
-            String::from("no target-key candidate passed every XCOD page CRC")
+            String::from("no target-key candidate passed every XCOD page CRC; for a raw flash dump, pass the key mcu_dump printed with --code-key")
         }
     })
 }
@@ -329,7 +345,7 @@ pub(super) fn decode(package: &[u8], result: &mut Extraction) -> Result<()> {
             .push(format!("PASS {path} whole-region CRC16 = {expected:#06x}"));
     }
 
-    let fingerprint = if stored_fingerprint == 0 {
+    let target = if stored_fingerprint == 0 {
         DEFAULT_FINGERPRINT
     } else {
         stored_fingerprint
@@ -341,7 +357,7 @@ pub(super) fn decode(package: &[u8], result: &mut Extraction) -> Result<()> {
             base: data[2],
             encoded: "raw/main-flash.encoded.bin",
         },
-        fingerprint,
+        target,
         None,
         result,
     )?;
@@ -397,7 +413,7 @@ pub(super) struct FlashSource<'a> {
 pub(super) fn decode_flash(
     flash: &[u8],
     source: &FlashSource,
-    fingerprint: u32,
+    target: u32,
     code_key: Option<u32>,
     result: &mut Extraction,
 ) -> Result<()> {
@@ -418,8 +434,13 @@ pub(super) fn decode_flash(
     result.add("flash-header.bin", &header, source.encoded, 0, None);
     let boot = decode_boot(flash, &header)?;
     result.validations.push(format!(
-        "PASS boot loader CRC16 = {:#06x} and identified bootstrap SHA256",
-        boot.crc
+        "PASS boot loader CRC16 = {:#06x}, {} bootstrap SHA256",
+        boot.crc,
+        if boot.identified {
+            "identified"
+        } else {
+            "unknown"
+        }
     ));
     result.add(
         "boot.bin",
@@ -462,14 +483,14 @@ pub(super) fn decode_flash(
         regions_in_flash.push(("xres".into(), bank.range.clone()));
     }
     disjoint(&regions_in_flash)?;
-    let (raw_key, code_seed, code_bytes) =
-        decode_code(&code, flash, fingerprint, boot.crc, code_key)?;
+    let target = boot.identified.then_some(target);
+    let (raw_key, code_seed, code_bytes) = decode_code(&code, flash, target, boot.crc, code_key)?;
     result.validations.push(if code_key.is_some() {
         "PASS XCOD page CRC16 with the supplied code key".into()
+    } else if boot.identified {
+        "PASS target fingerprint inversion: exactly one candidate passed every XCOD page CRC".into()
     } else {
-        String::from(
-            "PASS target fingerprint inversion: exactly one candidate passed every XCOD page CRC",
-        )
+        String::from("PASS code key recovered from encoded zero words passed every XCOD page CRC")
     });
     result.parameters = Some(DecodingParameters {
         header: HEADER_SEED,
@@ -477,7 +498,7 @@ pub(super) fn decode_flash(
         code: code_seed,
         boot: boot.seed,
         boot_crc: boot.crc,
-        fingerprint,
+        fingerprint: fingerprint(raw_key),
         raw_key,
         supplied_key: code_key.is_some(),
         resource_present,
@@ -574,13 +595,13 @@ mod tests {
         let mut flash = fixture(Some(0x1665b6e5));
         let bank = bank(&flash).unwrap();
         let (key, base, bytes) =
-            decode_code(&bank, &flash, DEFAULT_FINGERPRINT, 0xf3a4, None).unwrap();
+            decode_code(&bank, &flash, Some(DEFAULT_FINGERPRINT), 0xf3a4, None).unwrap();
         assert_eq!((key, base), (0xb5910419, 0x1665b6e5));
         assert_eq!(bytes[..PAGE], [0x31; PAGE]);
         assert_eq!(bytes[PAGE..], [0x32; PAGE]);
         flash[2 * PAGE] ^= 1;
         assert!(
-            decode_code(&bank, &flash, DEFAULT_FINGERPRINT, 0xf3a4, None)
+            decode_code(&bank, &flash, Some(DEFAULT_FINGERPRINT), 0xf3a4, None)
                 .unwrap_err()
                 .contains("no target-key candidate")
         );

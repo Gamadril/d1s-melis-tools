@@ -25,7 +25,7 @@ enum Command {
         /// Decode and validate in memory without writing files
         #[arg(long)]
         dry_run: bool,
-        /// Code key for a raw flash dump whose key is not the stock one;
+        /// Code key for a raw flash dump whose key cannot be recovered;
         /// mcu_dump prints it after a dump
         #[arg(long, value_parser = parse_key)]
         code_key: Option<u32>,

@@ -35,8 +35,7 @@ fn update_flash_crcs(package: &mut [u8]) {
     }
 }
 
-// Valid relocated sections and loader CRCs, but deliberately unknown boot code.
-// Bootstrap identity must be checked before assuming fingerprint semantics.
+// Valid relocated sections and loader CRCs, but no valid flash directory or banks.
 fn package_fixture() -> Vec<u8> {
     let mut package = vec![0; 0x1f00];
     package[..4].copy_from_slice(b"UPD\x01");
@@ -95,9 +94,9 @@ fn error(package: &[u8]) -> String {
 }
 
 #[test]
-fn unknown_bootstrap_is_rejected_but_outer_only_preserves_it() {
+fn invalid_flash_contents_are_rejected_but_outer_only_preserves_them() {
     let package = package_fixture();
-    assert!(error(&package).contains("unsupported boot-loader variant"));
+    assert!(error(&package).contains("flash directory CRC16"));
     let result = extract(&wrap(&package), &Options { outer_only: true }).unwrap();
     assert_eq!(result.wrapper.as_ref().unwrap().package, package);
     assert_eq!(result.artifacts.len(), 3);
